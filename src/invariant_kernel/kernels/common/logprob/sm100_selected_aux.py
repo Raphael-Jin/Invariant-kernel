@@ -375,9 +375,13 @@ def launch_sm100_selected_logprobs_aux(
     if tempered and precomputed_row_max is not None:
         raise ValueError("precomputed_row_max holds untempered maxima; pass temperatures=None")
     lanes_4 = True if tempered else max_contiguous_4
-    # Unused pointer arguments still need a valid tensor of the right element type.
+    # Unused pointer arguments still need a valid tensor of the right element type. The
+    # writable ones never alias a live output: nothing is stored through them while
+    # ``WITH_SUM_PI_SQUARED`` is off, and a store that slipped past that switch must not
+    # land in ``entropy`` or in the per-tile entropy sums.
     temps_arg = temperatures if tempered else entropy
-    sq_arg = sum_pi_squared if with_sq else entropy
+    unused = None if with_sq else _ws_1d(workspace, "lp_unused", 1, device, torch.float32)
+    sq_arg = sum_pi_squared if with_sq else unused
     unaligned = (vocab_size % 16) != 0
     geometry = _split_geometry(vocab_size, num_rows, split_max_rows)
     with torch.cuda.device(device):
@@ -452,7 +456,7 @@ def launch_sm100_selected_logprobs_aux(
         partial_sq_t = (
             _ws_1d(workspace, "lp_psq_t", tiles, device, torch.float32)
             if with_sq
-            else partial_ent_t
+            else unused
         )
         exp_sum_kernel = (
             _sm100_tile_exp_sum_aux_unaligned_stride_kernel

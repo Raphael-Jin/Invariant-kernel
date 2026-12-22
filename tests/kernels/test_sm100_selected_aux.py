@@ -799,6 +799,45 @@ def test_sm100_chunked_head_aux_sentinel_labels_keep_metric_gradients(tempered: 
     assert torch.count_nonzero(d_aux_s[1][mask]) == 0
 
 
+@pytest.mark.sm100
+@pytest.mark.kernel
+@pytest.mark.gate1
+@pytest.mark.parametrize("vocab", [248320, 1000], ids=["split-tile", "one-cta"])
+@pytest.mark.parametrize("tempered", [False, True])
+def test_sm100_aux_unused_sum_pi_squared_slots_take_their_own_buffer(vocab: int, tempered: bool) -> None:
+    """Without ``sum_pi_squared`` its writable pointers neither alias an output nor get written.
+
+    The stores behind them are compiled out by ``WITH_SUM_PI_SQUARED``. Were one to slip past
+    that switch, it would land in the one-element ``lp_unused`` buffer (and past it), which
+    the sentinel shows, and not overwrite ``entropy`` with ``sum(p^2)``.
+    """
+    require_sm100()
+    rows = 300
+    assert (aux._split_geometry(vocab, rows, aux.DEFAULT_SPLIT_MAX_ROWS) is None) == (vocab == 1000)
+    gen = torch.Generator().manual_seed(vocab)
+    logits = (torch.randn((rows, vocab), generator=gen) * 2.0).bfloat16().cuda()
+    ids = torch.randint(0, vocab, (rows,), generator=gen).cuda()
+    temps = (torch.rand((rows,), generator=gen) + 0.4).cuda() if tempered else None
+    want, want_entropy, _ = _launch_aux(logits, ids, temps, True)
+
+    sentinel = -7.0
+    workspace = {"lp_unused": torch.full((1,), sentinel, device="cuda")}
+    out, entropy, _ = _launch_aux(
+        logits, ids, temps, True, with_sum_pi_squared=False, workspace=workspace
+    )
+    assert workspace["lp_unused"].item() == sentinel
+    assert_zero_ulp(out, want, label="selected without sum_pi_squared")
+    assert_zero_ulp(entropy, want_entropy, label="entropy without sum_pi_squared")
+
+    # The buffer is the launcher's own, and only a request without sum(p^2) needs it.
+    fresh: dict = {}
+    _launch_aux(logits, ids, temps, True, with_sum_pi_squared=False, workspace=fresh)
+    assert fresh["lp_unused"].numel() == 1
+    both: dict = {}
+    _launch_aux(logits, ids, temps, True, workspace=both)
+    assert "lp_unused" not in both
+
+
 def _tensors_on_node(output: torch.Tensor) -> list[str]:
     """Names of tensors kept as plain attributes of ``output``'s autograd node."""
     return [name for name, value in vars(output.grad_fn).items() if isinstance(value, torch.Tensor)]
