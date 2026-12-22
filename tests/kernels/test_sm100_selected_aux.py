@@ -535,10 +535,12 @@ def test_sm100_aux_vjp_keeps_the_row_maximum_at_small_temperatures(
 ) -> None:
     """``p`` of the row maximum stays consistent with the statistics pass at any temperature.
 
-    The statistics hold the rounding residual of ``max(logit) / T`` (half an ULP of it at
-    most). A write pass that does not reproduce it is off by ``2^residual`` on the row
-    maximum: invisible at sampling temperatures, a wrong gradient below ``T ~ 1e-2`` when
-    ``1 / T`` is inexact in FP32, and ``1e27`` at the ``1e-8`` clamp of a greedy row.
+    Both passes take the gap to the row maximum in logit units and scale it afterwards, so
+    the maximum's exponent is exactly zero in each. Shifting the scaled logit instead leaves
+    the rounding residual of ``max(logit) / T`` (half an ULP of it at most) in the
+    statistics, and a write pass that does not reproduce it is off by ``2^residual`` on the
+    row maximum: invisible at sampling temperatures, a wrong gradient below ``T ~ 1e-2``
+    when ``1 / T`` is inexact in FP32, and ``1e27`` at the ``1e-8`` clamp of a greedy row.
     """
     require_sm100()
     from invariant_kernel.kernels.common.logprob.softmax_backward import (
@@ -591,6 +593,146 @@ def test_sm100_aux_vjp_keeps_the_row_maximum_at_small_temperatures(
         assert torch.isfinite(got).all(), name
         error = (got.double() / inv_t - want).abs()
         assert bool((error <= rel_tol * want.abs() + 2e-5).all()), (name, float(error.max()))
+
+
+@pytest.mark.sm100
+@pytest.mark.kernel
+@pytest.mark.gate2
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_sm100_tempered_vjps_are_exact_on_one_hot_rows_at_the_greedy_clamp(
+    dtype: torch.dtype,
+) -> None:
+    """A one-hot row scoring its own maximum has zero gradient for any size of that maximum.
+
+    At ``T = 1e-8`` a row maximum of ``21.5`` puts ``logit / T`` at ``2^31``, where half an
+    ULP is ``128`` nats. A statistics pass that exponentiates the rounding residual of
+    ``max / T`` gets ``inf`` or ``0`` from there on (``30.5 * 1e8`` rounds down by ``128``,
+    ``31.5 * 1e8`` up): ``1e8`` and ``-inf`` selected-only gradients, NaN entropy gradients,
+    on rows whose forward values are exact.
+    """
+    require_sm100()
+    from invariant_kernel.kernels.common.logprob.softmax_backward import (
+        selected_logprob_tempered_vjp_fast,
+    )
+
+    vocab = 248320
+    # The two reported maxima, then every BF16 value in [1, 64): ``max / T`` from below
+    # ``2^31`` (``21.5``) to above ``2^32`` (``43``).
+    swept = torch.arange(1.0, 64.0, 0.125).bfloat16().float().unique()
+    peaks = torch.cat([torch.tensor([30.5, 31.5]), swept]).cuda()
+    count = peaks.numel()
+    rows = 2 * count
+    # First half: the maximum over zeros. Second half: a negative maximum over ``-100``.
+    logits = torch.zeros((rows, vocab), device="cuda")
+    logits[count:] = -100.0
+    gen = torch.Generator(device="cuda").manual_seed(3)
+    ids = torch.randint(0, vocab, (rows,), device="cuda", generator=gen)
+    row_index = torch.arange(rows, device="cuda")
+    logits[row_index, ids] = torch.cat([peaks, -peaks])
+    logits = logits.to(dtype)
+    temps = torch.full((rows,), 1e-8, device="cuda")
+
+    selected, entropy, sum_pi_squared = _launch_aux(logits, ids, temps, True)
+    assert torch.count_nonzero(selected) == 0 and torch.count_nonzero(entropy) == 0
+    assert bool((sum_pi_squared == 1.0).all())
+
+    grad = torch.randn((rows,), device="cuda", generator=gen)
+    zeros = torch.zeros_like(grad)
+
+    def assert_zero_gradient(name: str, dz: torch.Tensor) -> None:
+        wrong = ((dz != 0) | ~torch.isfinite(dz)).any(dim=1)
+        maxima = logits[row_index, ids][wrong].float().tolist()
+        assert not maxima, f"{name}: non-zero or non-finite gradient at row maxima {maxima[:8]}"
+
+    assert_zero_gradient(
+        "selected-only", selected_logprob_tempered_vjp_fast(logits, ids, grad, temps)
+    )
+    for name, cotangents in (
+        ("joint, selected", (grad, zeros, zeros)),
+        ("joint, entropy", (zeros, grad, zeros)),
+        ("joint, sum_pi_squared", (zeros, zeros, grad)),
+        ("joint, all", (grad, grad, grad)),
+    ):
+        assert_zero_gradient(
+            name,
+            aux.selected_logprob_aux_vjp_fast(
+                logits, ids, cotangents[0], cotangents[1], entropy,
+                grad_sum_pi_squared=cotangents[2], sum_pi_squared=sum_pi_squared,
+                temperatures=temps,
+            ),
+        )
+
+
+_FINITE_SUPPRESSION_CASES = [
+    # temperature, fill
+    pytest.param(None, torch.finfo(torch.bfloat16).min, id="untempered-bf16-min"),
+    pytest.param(1.0, torch.finfo(torch.bfloat16).min, id="T1-bf16-min"),
+    pytest.param(0.7, torch.finfo(torch.bfloat16).min, id="T0.7-bf16-min"),
+    pytest.param(0.7, -1e31, id="T0.7-1e31"),
+    pytest.param(1e-8, -1e31, id="greedy-1e31"),
+]
+
+
+@pytest.mark.sm100
+@pytest.mark.kernel
+@pytest.mark.gate2
+@pytest.mark.parametrize(("temperature", "fill"), _FINITE_SUPPRESSION_CASES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_sm100_aux_vjp_finite_suppressed_logits_act_like_masked_ones(
+    temperature: float | None, fill: float, dtype: torch.dtype
+) -> None:
+    """A logit suppressed with a large finite value has zero probability and zero gradient.
+
+    Its ``p`` underflows to ``0`` like a ``-inf`` entry's, but the entry is not masked out,
+    and once its exponent overflows to ``-inf`` (``finfo.min * log2(e)``, ``-1e31 / 1e-8``)
+    the entropy term is ``0 * -inf`` unless it is gated on ``p``. Whole statistics tiles of
+    such values also make a suppressed value the running maximum of its tile.
+    """
+    require_sm100()
+    from invariant_kernel.kernels.common.logprob.softmax_backward import (
+        selected_logprob_logits_vjp_fast,
+        selected_logprob_tempered_vjp_fast,
+    )
+
+    rows, vocab = 8, 248320
+    gen = torch.Generator().manual_seed(29)  # CPU stream: the same rows on every GPU model
+    base = torch.randn((rows, vocab), generator=gen) * 3.0
+    suppressed = torch.zeros((vocab,), dtype=torch.bool)
+    suppressed[5::97] = True
+    suppressed[: 3 * 8192 + 100] = True  # whole 2048-wide tiles and whole CTAs of the VJP
+    allowed = torch.nonzero(~suppressed).flatten()
+    ids = allowed[torch.randint(0, allowed.numel(), (rows,), generator=gen)].cuda()
+    grads = [torch.randn((rows,), generator=gen).cuda() for _ in range(3)]
+    filled = base.masked_fill(suppressed, fill).to(device="cuda", dtype=dtype)
+    masked = base.masked_fill(suppressed, float("-inf")).to(device="cuda", dtype=dtype)
+    suppressed = suppressed.cuda()
+    temps = None if temperature is None else torch.full((rows,), temperature, device="cuda")
+
+    forward = _launch_aux(masked, ids, temps, True)
+    for name, got, want in zip(
+        ("selected", "entropy", "sum_pi_squared"), _launch_aux(filled, ids, temps, True), forward
+    ):
+        assert torch.isfinite(got).all(), name
+        assert_zero_ulp(got, want, label=f"forward {name} with finite suppression")
+
+    def selected_only(logits: torch.Tensor) -> torch.Tensor:
+        if temps is None:
+            return selected_logprob_logits_vjp_fast(logits, ids, grads[0])
+        return selected_logprob_tempered_vjp_fast(logits, ids, grads[0], temps)
+
+    def joint(logits: torch.Tensor) -> torch.Tensor:
+        return aux.selected_logprob_aux_vjp_fast(
+            logits, ids, grads[0], grads[1], forward[1], grad_sum_pi_squared=grads[2],
+            sum_pi_squared=forward[2], temperatures=temps,
+        )
+
+    for name, vjp in (("selected-only", selected_only), ("joint", joint)):
+        got, want = vjp(filled), vjp(masked)
+        assert torch.isfinite(got).all(), name
+        assert torch.count_nonzero(got[:, suppressed]) == 0, name
+        assert_zero_ulp(
+            got[:, ~suppressed], want[:, ~suppressed], label=f"{name} VJP with finite suppression"
+        )
 
 
 @pytest.mark.sm100

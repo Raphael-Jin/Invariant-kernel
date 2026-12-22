@@ -277,16 +277,17 @@ def _vjp_write_grad_aux_kernel(
     The selected-logprob part is the expression of ``_vjp_write_grad_kernel`` (untempered,
     ``rmax_ptr`` holds its ``lse_log2``) or ``_tempered_vjp_write_grad_kernel``. A row whose
     auxiliary cotangent is exactly zero skips that term, so a non-finite forward metric
-    cannot reach a gradient that does not ask for it.
+    cannot reach a gradient that does not ask for it. An entry with ``p == 0`` contributes
+    nothing to the entropy term, as in the forward pass (``e > 0``): that includes a finite
+    logit so low that its exponent overflows to ``-inf`` (a ``finfo.min`` mask).
 
-    The exponent is written with explicit ``tl.fma``. The statistics pass computes
-    ``raw * inv_t - max`` fused, so ``log2_l`` carries the rounding residual of the row
-    maximum (up to half an ULP of ``logit / temperature``), and it cancels only if the write
-    pass forms the same fused value. The selected-only kernels get that from compiler
-    contraction on every vector lane. Here ``log2_p`` has a second use and contraction fused
-    16 of 64 lanes, which left ``p`` of a row maximum on the other lanes off by
-    ``2^residual``: one BF16 ULP at sampling temperatures, ``1e27`` at the ``1e-8`` greedy
-    clamp.
+    The tempered exponent takes the gap to the row maximum in logit units and scales it
+    afterwards, ``(raw - rmax) * inv_t``, as the statistics pass does: exactly ``0`` at the
+    maximum and never positive, at any temperature. The last step is an explicit ``tl.fma``,
+    the form ``_tempered_vjp_write_grad_kernel`` writes and ``_vjp_write_grad_kernel``
+    compiles to on every vector lane. Here ``log2_p`` has a second use, and contraction left
+    to the compiler is not uniform across lanes (an earlier form of this exponent fused 16
+    of 64), which moves ``p`` off the selected-only bits on the others.
     """
     row = tl.program_id(0).to(tl.int64)
     pid_t = tl.program_id(1)
@@ -317,14 +318,18 @@ def _vjp_write_grad_aux_kernel(
         raw = tl.load(row_in + col, mask=in_bounds, other=float("-inf")).to(tl.float32)
         finite = in_bounds & (raw > float("-inf"))
         if TEMPERED:
-            log2_p = tl.fma(tl.fma(raw, inv_t, -rmax), _LOG2E, -log2_l)
+            log2_p = tl.fma((raw - rmax) * inv_t, _LOG2E, -log2_l)
         else:
             log2_p = tl.fma(raw, _LOG2E, -rmax)
         p = tl.where(finite, tl.exp2(log2_p), 0.0)
         res = -p * g
         res = tl.where(col == lbl, res + g, res)
         ln_p = tl.where(finite, log2_p, 0.0) * _LN2
-        res = tl.where(g_ent != 0.0, res - g_ent * p * (ln_p + ent), res)
+        # p == 0 also covers a finite logit whose exponent overflowed to -inf, where
+        # p * ln(p) would be 0 * -inf instead of its limit 0. A NaN p is not 0 and still
+        # propagates.
+        ln_p_plus_ent = tl.where(p == 0.0, 0.0, ln_p + ent)
+        res = tl.where(g_ent != 0.0, res - g_ent * p * ln_p_plus_ent, res)
         if WITH_SUM_PI_SQUARED:
             res = tl.where(g_sq != 0.0, res + g_sq * 2.0 * p * (p - sq), res)
         tl.store(row_out + col, tl.where(raw > float("-inf"), res, 0.0), mask=in_bounds)
@@ -598,6 +603,7 @@ def selected_logprob_aux_vjp_fast(
                 num_warps=4,
             )
             _tempered_vjp_fold_stats_kernel[(rows,)](
+                temps_c,
                 pm,
                 pl,
                 rmax,
