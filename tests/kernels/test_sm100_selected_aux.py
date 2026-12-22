@@ -771,7 +771,9 @@ def test_sm100_chunked_head_aux_sentinel_labels_keep_metric_gradients(tempered: 
     mask[vocab - 243 :] = True
     plain = torch.randint(0, vocab - 243, (rows,), device="cuda", generator=gen)
     sentinel = plain.clone()
-    sentinel[1], sentinel[2], sentinel[4] = -100, -1, vocab - 1
+    # Ignore index, -1, a masked token and a label past the vocabulary.
+    bad = [1, 2, 4, 7]
+    sentinel[1], sentinel[2], sentinel[4], sentinel[7] = -100, -1, vocab - 1, vocab + 7
     temps = (torch.rand((rows,), device="cuda", generator=gen) + 0.5) if tempered else None
 
     def run(labels: torch.Tensor):
@@ -787,16 +789,43 @@ def test_sm100_chunked_head_aux_sentinel_labels_keep_metric_gradients(tempered: 
 
     lp_s, entropy_s, squares_s, d_lp_s, d_aux_s = run(sentinel)
     lp_p, entropy_p, squares_p, _, d_aux_p = run(plain)
-    assert bool(torch.isneginf(lp_s[[1, 2, 4]]).all())
+    assert bool(torch.isneginf(lp_s[bad]).all())
     assert_zero_ulp(entropy_s, entropy_p, label="entropy is label independent")
     assert_zero_ulp(squares_s, squares_p, label="sum_pi_squared is label independent")
     # The selected-logprob gradient skips unscoreable rows; the metric gradient does not.
-    assert torch.count_nonzero(d_lp_s[0][[1, 2, 4]]) == 0
+    assert torch.count_nonzero(d_lp_s[0][bad]) == 0
     assert torch.isfinite(d_lp_s[0]).all() and torch.isfinite(d_lp_s[1]).all()
     for index, name in enumerate(("dh", "dW")):
         assert_zero_ulp(d_aux_s[index], d_aux_p[index], label=f"metric {name} is label independent")
-    assert torch.count_nonzero(d_aux_s[0][[1, 2, 4]].float().abs().sum(dim=1)) == 3
+    assert torch.count_nonzero(d_aux_s[0][bad].float().abs().sum(dim=1)) == len(bad)
     assert torch.count_nonzero(d_aux_s[1][mask]) == 0
+
+    # The loss above never hands backward a selected-logprob cotangent on an unscoreable row.
+    # Hand it one: backward itself has to drop it, alone and next to the metric cotangents.
+    hg = h.clone().requires_grad_(True)
+    wg = w.clone().requires_grad_(True)
+    lp, entropy, squares = ops.chunked_selected_lm_head(
+        hg, wg, sentinel, temperatures=temps, vocabulary_mask=mask, chunk_size=128,
+        calculate_entropy=True, calculate_sum_pi_squared=True,
+    )
+    ones = torch.ones_like(lp)
+    scoreable = ones.clone()
+    scoreable[bad] = 0.0
+    for name, outputs, metric_cotangents in (
+        ("alone", [lp], []),
+        ("with the metrics", [lp, entropy, squares], [ones, -ones]),
+    ):
+        got = torch.autograd.grad(outputs, (hg, wg), [ones, *metric_cotangents], retain_graph=True)
+        want = torch.autograd.grad(
+            outputs, (hg, wg), [scoreable, *metric_cotangents], retain_graph=True
+        )
+        assert torch.isfinite(got[0]).all() and torch.isfinite(got[1]).all()
+        for index, grad_name in enumerate(("dh", "dW")):
+            assert_zero_ulp(
+                got[index], want[index], label=f"{grad_name} of unscoreable rows, {name}"
+            )
+        kept = torch.count_nonzero(got[0][bad].float().abs().sum(dim=1))
+        assert kept == (len(bad) if metric_cotangents else 0)
 
 
 @pytest.mark.sm100
