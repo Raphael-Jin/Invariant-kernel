@@ -232,11 +232,13 @@ def test_qwen38_aux_requests_use_the_fused_head_only_at_unit_temperature_cpu(
     score(torch.tensor([0.7, 1.0]))
     assert routes == ["chunked"] * 3
 
-    # Opted out, even an all-unit request keeps the chunked route and its metrics.
+    # Opted out, even an all-unit request keeps the chunked route and its metrics: a row's
+    # route, and with it its metrics, no longer depends on the other rows' temperatures.
     routes.clear()
     score(torch.ones(2), temperature_is_one=True, fused_aux_metrics=False)
     score(None, fused_aux_metrics=False)
-    assert routes == ["chunked"] * 2
+    score(torch.tensor([0.7, 1.0]), fused_aux_metrics=False)
+    assert routes == ["chunked"] * 3
 
 
 

@@ -130,7 +130,9 @@ class ScoringRequestBase:
     ``fused_aux_metrics`` keeps requested entropy / ``sum(p^2)`` on the fused SM100
     selected-logprob head: FP32 metrics of the distribution the log-probability uses.
     ``False`` restores the chunked route's BF16 metrics of BF16-tempered logits; the two
-    definitions differ per token.
+    definitions differ per token. An adapter picks the route per request (Qwen3.8 fuses
+    only all-unit-temperature requests), so with the default a row's metrics can depend on
+    the other rows' temperatures; with ``False`` they do not.
     """
 
     indices: torch.Tensor

@@ -13,7 +13,9 @@ selected-logprob reduction, tail-absorbing chunk scheduling, and the fast
 in-place 2-pass online VJP. Entropy and ``sum(p^2)`` requests stay on that path
 when every temperature is exactly ``1`` (the metrics ride the exp-sum pass);
 greedy ``0`` rows, and requests with ``fused_aux_metrics=False``, keep the chunked
-route and its BF16, clamped-temperature metrics.
+route and its BF16, clamped-temperature metrics. The route is chosen for the whole
+request, so with the default a ``T = 1`` row's metrics depend on whether its request
+also holds a ``T != 1`` row; ``fused_aux_metrics=False`` removes that dependence.
 """
 from __future__ import annotations
 

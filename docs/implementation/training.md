@@ -209,11 +209,15 @@ the exp-sum pass that produces the log-probability denominator, and the joint
 VJP adds their gradients in the existing write pass. The selected
 log-probabilities keep their bits. The metrics are FP32 values of the
 distribution the log-probability uses (FP32 `logit / temperature`), and are
-batch- and chunk-invariant; the chunked route computes them from BF16-tempered
+batch- and chunk-invariant within that route; the chunked route computes them from BF16-tempered
 logits in BF16, so the two routes agree only to BF16 precision and the metrics
 remain outside the byte-exact contract. `fused_aux_metrics=False` on the scoring
 request, or `compute_token_logprobs(fused_aux_metrics=False)`, keeps the chunked
-route and its values; the VeRL integrations use the default.
+route and its values; the VeRL integrations use the default. Q38 picks the route
+per request, not per row: a `T = 1` row reports the fused FP32 metrics only while
+every row of its request is at `T = 1`, and the chunked BF16 ones otherwise, so its
+metrics and their gradients are invariant across same-route requests only;
+`fused_aux_metrics=False` makes them independent of the other rows' temperatures.
 `tests/kernels/test_sm100_selected_aux.py`
 and `tests/trainer/test_fused_head_aux_metrics.py` pin the routing on CPU and
 the bits, accuracy and Gate 2 gradients on SM100.

@@ -1323,7 +1323,9 @@ def compute_token_logprobs(
     selected-logprob head: FP32 entropy of the distribution the log-probability uses.
     ``fused_aux_metrics=False`` computes it on the chunked route instead, from BF16-tempered
     logits in BF16; the two agree only to BF16 precision, and the log-probabilities are the
-    same bits either way.
+    same bits either way. Qwen3.8 / Qwen4-35B take the fused head only when every temperature
+    of the call is exactly ``1``, so a row's entropy there also depends on the other rows'
+    temperatures unless ``fused_aux_metrics=False``.
     """
     import torch
 
