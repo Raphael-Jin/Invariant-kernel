@@ -541,6 +541,14 @@ def test_sm100_aux_vjp_keeps_the_row_maximum_at_small_temperatures(
     statistics, and a write pass that does not reproduce it is off by ``2^residual`` on the
     row maximum: invisible at sampling temperatures, a wrong gradient below ``T ~ 1e-2``
     when ``1 / T`` is inexact in FP32, and ``1e27`` at the ``1e-8`` clamp of a greedy row.
+
+    The metric gradients are checked with the metrics of the distribution the VJP
+    differentiates, ``softmax(gap * (1 / T))``. The forward pass reports those of
+    ``softmax(RN32(logit / T))``, which rounds each scaled logit separately: for FP32 logits
+    a few temperatures apart at ``T = 1e-3`` the two entropies differ by ``1e-4``, and that
+    difference times ``p`` would show up in the gradient. Half the rows hold such near-ties
+    (exact ties once the dtype cannot resolve the gap), so the case does not depend on the
+    random stream, which is drawn on the CPU to be the same on every GPU.
     """
     require_sm100()
     from invariant_kernel.kernels.common.logprob.softmax_backward import (
@@ -548,15 +556,24 @@ def test_sm100_aux_vjp_keeps_the_row_maximum_at_small_temperatures(
     )
 
     rows, vocab = 32, 248320
-    gen = torch.Generator(device="cuda").manual_seed(5)
-    logits = (torch.randn((rows, vocab), device="cuda", generator=gen) * 2.0 + 10.0).to(dtype)
-    ids = torch.randint(0, vocab, (rows,), device="cuda", generator=gen)
-    # Even rows score their own maximum: at a small temperature the true gradient there is 0.
+    gen = torch.Generator().manual_seed(5)
+    logits = torch.randn((rows, vocab), generator=gen) * 2.0 + 10.0
+    # The second half: a runner-up 0.5..8 temperatures below the row maximum, a third token
+    # twice as far.
+    near = torch.arange(rows // 2, rows)
+    gaps = torch.linspace(0.5, 8.0, near.numel()) * temperature
+    top = logits[near].max(dim=-1).values
+    logits[near, 9000] = top - gaps
+    logits[near, 123456] = top - 2.0 * gaps
+    logits = logits.to(dtype).cuda()
+    ids = torch.randint(0, vocab, (rows,), generator=gen).cuda()
+    # Even rows score their own maximum: at a small temperature the true gradient there is 0
+    # unless the row is tied.
     ids[::2] = logits[::2].float().argmax(dim=-1)
     temps = torch.full((rows,), temperature, device="cuda")
     inv_t = (1.0 / temps).double()[:, None]
     _, entropy, sum_pi_squared = _launch_aux(logits, ids, temps, True)
-    grad = torch.randn((rows,), device="cuda", generator=gen)
+    grad = torch.randn((rows,), generator=gen).cuda()
     zeros, ones = torch.zeros_like(grad), torch.ones_like(grad)
     rel_tol = 2.0**-7 if dtype is torch.bfloat16 else 2.0**-18
 
@@ -571,20 +588,22 @@ def test_sm100_aux_vjp_keeps_the_row_maximum_at_small_temperatures(
         assert bool(((joint.double() - selected).abs() <= rel_tol * selected.abs()).all())
 
     # Each metric alone, against FP64 on the distribution the VJP uses (``logit * (1 / T)``),
-    # in units of ``d / dz`` so one bound serves every temperature.
+    # in units of ``d / dz`` so one bound serves every temperature. The metrics it is given
+    # are those of that distribution too.
     leaf = (logits.double() * inv_t).requires_grad_(True)
     logp = torch.log_softmax(leaf, dim=-1)
     prob = logp.exp()
-    want_entropy = torch.autograd.grad(
-        -(prob * logp.masked_fill(prob == 0, 0.0)).sum(), leaf, retain_graph=True
-    )[0]
-    want_squares = torch.autograd.grad((prob * prob).sum(), leaf)[0]
+    vjp_entropy = -(prob * logp.masked_fill(prob == 0, 0.0)).sum(-1)
+    vjp_squares = (prob * prob).sum(-1)
+    want_entropy = torch.autograd.grad(vjp_entropy.sum(), leaf, retain_graph=True)[0]
+    want_squares = torch.autograd.grad(vjp_squares.sum(), leaf)[0]
+    vjp_entropy, vjp_squares = vjp_entropy.detach().float(), vjp_squares.detach().float()
     got_entropy = aux.selected_logprob_aux_vjp_fast(
-        logits, ids, zeros, ones, entropy, temperatures=temps
+        logits, ids, zeros, ones, vjp_entropy, temperatures=temps
     )
     got_squares = aux.selected_logprob_aux_vjp_fast(
-        logits, ids, zeros, zeros, entropy, grad_sum_pi_squared=ones,
-        sum_pi_squared=sum_pi_squared, temperatures=temps,
+        logits, ids, zeros, zeros, vjp_entropy, grad_sum_pi_squared=ones,
+        sum_pi_squared=vjp_squares, temperatures=temps,
     )
     for name, got, want in (
         ("entropy", got_entropy, want_entropy),
