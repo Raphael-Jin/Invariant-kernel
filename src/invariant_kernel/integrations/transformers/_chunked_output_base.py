@@ -515,9 +515,10 @@ def fused_selected_head_backward(
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """SM100 chunked selected-logprob backward with in-place online VJP and FP32 ``dW``.
 
-    Passing the forward ``entropy`` (and optionally ``sum_pi_squared``) of the same rows
-    switches to the joint VJP, which adds ``grad_entropy`` / ``grad_sum_pi_squared`` (``None``
-    means zero) to the selected-logprob gradient in the same write pass.
+    Passing the forward ``entropy`` and/or ``sum_pi_squared`` of the same rows switches to the
+    joint VJP, which adds ``grad_entropy`` / ``grad_sum_pi_squared`` (``None`` means zero) to
+    the selected-logprob gradient in the same write pass. ``entropy`` is only read where its
+    cotangent is non-zero, so a request without an entropy output passes ``None``.
     """
     from invariant_kernel.kernels.common.logprob.sm100_selected_aux import (
         selected_logprob_aux_vjp_fast,
@@ -561,9 +562,11 @@ def fused_selected_head_backward(
             return torch.zeros((rows,), device=hidden.device, dtype=torch.float32)
         return value.reshape(-1).to(device=hidden.device, dtype=torch.float32).contiguous()
 
-    ent_c = None if entropy is None else _fp32_rows(entropy)
-    grad_ent_c = None if entropy is None else _fp32_rows(grad_entropy)
-    sq_c = None if (entropy is None or sum_pi_squared is None) else _fp32_rows(sum_pi_squared)
+    with_aux = entropy is not None or sum_pi_squared is not None
+    grad_ent_c = _fp32_rows(grad_entropy if entropy is not None else None) if with_aux else None
+    # Without the forward entropy its cotangent is zero, and those zeros stand in for it.
+    ent_c = grad_ent_c if entropy is None else _fp32_rows(entropy)
+    sq_c = None if sum_pi_squared is None else _fp32_rows(sum_pi_squared)
     grad_sq_c = None if sq_c is None else _fp32_rows(grad_sum_pi_squared)
 
     chunks = plan_head_chunks(rows, chunk_size, mode="backward", error_prefix=spec.error_prefix)
@@ -717,10 +720,6 @@ class _FusedSelectedHeadAux(torch.autograd.Function):
         outputs = [selected]
         if calculate_entropy:
             outputs.append(entropy)
-            ctx.entropy = None
-        else:
-            # Not an output, so autograd cannot save it: it stays on the node.
-            ctx.entropy = entropy
         if calculate_sum_pi_squared:
             outputs.append(sum_pi_squared)
         ctx.has_entropy = bool(calculate_entropy)
@@ -746,7 +745,7 @@ class _FusedSelectedHeadAux(torch.autograd.Function):
             grad_selected = torch.zeros(
                 (hidden.shape[0],), device=hidden.device, dtype=torch.float32
             )
-        entropy = next(aux_iter) if ctx.has_entropy else ctx.entropy
+        entropy = next(aux_iter) if ctx.has_entropy else None
         grad_entropy = next(grad_iter) if ctx.has_entropy else None
         sum_pi_squared = next(aux_iter) if ctx.has_sum_pi_squared else None
         grad_sum_pi_squared = next(grad_iter) if ctx.has_sum_pi_squared else None

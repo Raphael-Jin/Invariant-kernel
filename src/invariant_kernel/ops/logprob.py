@@ -570,10 +570,6 @@ class _ChunkedSelectedLmHeadAuxFn(torch.autograd.Function):
         if calculate_entropy:
             outputs.append(entropy_1d.view(lead_shape))
             saved_entropy = outputs[-1]
-            ctx.entropy_1d = None
-        else:
-            # Not an output: autograd cannot track it, so it lives on the node instead.
-            ctx.entropy_1d = entropy_1d
         saved_sq = empty_u8
         if sq_1d is not None:
             outputs.append(sq_1d.view(lead_shape))
@@ -621,7 +617,9 @@ class _ChunkedSelectedLmHeadAuxFn(torch.autograd.Function):
         grad_iter = iter(grads)
         grad_1d = _row_grad(next(grad_iter))
         grad_ent_1d = _row_grad(next(grad_iter) if ctx.has_entropy else None)
-        ent_1d = (ent_saved if ctx.has_entropy else ctx.entropy_1d).reshape(rows)
+        # Without an entropy output its cotangent is zero and the VJP never uses the forward
+        # value, so nothing was saved for it: the zeros stand in.
+        ent_1d = ent_saved.reshape(rows) if ctx.has_entropy else grad_ent_1d
         grad_sq_1d = _row_grad(next(grad_iter)) if ctx.has_sq else None
         sq_1d = sq_saved.reshape(rows) if ctx.has_sq else None
 

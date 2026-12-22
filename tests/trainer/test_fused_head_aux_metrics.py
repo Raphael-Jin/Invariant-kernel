@@ -10,6 +10,8 @@ with the chunked ``score_chunked_lm_head_rows`` route it replaces.
 
 from __future__ import annotations
 
+import contextlib
+
 import pytest
 import torch
 
@@ -451,3 +453,44 @@ def test_sm100_qwen38_fused_head_aux_uses_the_fused_row_max_route(hidden: int) -
     assert_zero_ulp(with_aux[0], selected, label="q38 selected with aux")
     for index, name in enumerate(("selected", "entropy", "sum_pi_squared")):
         assert_zero_ulp(scanned[index], with_aux[index][:300], label=f"q38 {name} row-max route")
+
+
+@pytest.mark.sm100
+@pytest.mark.trainer
+@pytest.mark.gate1
+@pytest.mark.parametrize("tempered", [False, True])
+def test_sm100_fused_head_sum_pi_squared_only_keeps_no_tensor_on_the_autograd_node(tempered: bool) -> None:
+    """A ``sum(p^2)``-only request saves tensors through ``save_for_backward`` alone."""
+    require_sm100("fused-head auxiliary metrics require SM100/B200 CUDA")
+    device = torch.device("cuda")
+    gen = torch.Generator().manual_seed(61)
+    rows, vocab, hidden = 300, 248320, 2560
+    h = (torch.randn((rows, hidden), generator=gen) * 0.5).bfloat16().to(device)
+    w = (torch.randn((vocab, hidden), generator=gen) * hidden**-0.5).bfloat16().to(device)
+    labels = torch.randint(0, vocab - 400, (rows,), generator=gen).to(device)
+    mask = torch.zeros((vocab,), device=device, dtype=torch.bool)
+    mask[vocab - 243 :] = True
+    temps = (torch.rand((rows,), generator=gen) + 0.4).to(device) if tempered else None
+    g, g_sq = (torch.randn((rows,), generator=gen).to(device) for _ in range(2))
+    spec = q38_co._qwen38_head_spec(hidden)
+
+    def grads(*, save_on_cpu=False, **flags):
+        hg, wg = h.clone().requires_grad_(True), w.clone().requires_grad_(True)
+        hooks = torch.autograd.graph.save_on_cpu() if save_on_cpu else contextlib.nullcontext()
+        with hooks:
+            out = co_base.run_fused_selected_head(
+                hg, wg, labels, spec=spec, temperatures=temps, vocabulary_mask=mask, **flags
+            )
+        node = out[-1].grad_fn
+        assert [name for name, value in vars(node).items() if isinstance(value, torch.Tensor)] == []
+        return torch.autograd.grad([out[0], out[-1]], (hg, wg), [g, g_sq])
+
+    want = grads(calculate_sum_pi_squared=True)
+    assert all(torch.isfinite(grad).all() for grad in want)
+    for name, got in (
+        ("under save_on_cpu", grads(save_on_cpu=True, calculate_sum_pi_squared=True)),
+        # The same loss with an entropy output that receives no cotangent.
+        ("next to an unused entropy", grads(calculate_entropy=True, calculate_sum_pi_squared=True)),
+    ):
+        assert_zero_ulp(got[0], want[0], label=f"dh {name}")
+        assert_zero_ulp(got[1], want[1], label=f"dw {name}")

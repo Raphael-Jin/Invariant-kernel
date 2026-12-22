@@ -780,6 +780,81 @@ def test_sm100_chunked_head_aux_sentinel_labels_keep_metric_gradients(tempered: 
     assert torch.count_nonzero(d_aux_s[1][mask]) == 0
 
 
+def _tensors_on_node(output: torch.Tensor) -> list[str]:
+    """Names of tensors kept as plain attributes of ``output``'s autograd node."""
+    return [name for name, value in vars(output.grad_fn).items() if isinstance(value, torch.Tensor)]
+
+
+@pytest.mark.sm100
+@pytest.mark.kernel
+@pytest.mark.gate1
+@pytest.mark.parametrize("tempered", [False, True])
+def test_sm100_aux_vjp_reads_entropy_only_where_its_cotangent_is_nonzero(tempered: bool) -> None:
+    """A caller without an entropy output has no forward entropy to pass."""
+    require_sm100()
+    gen = torch.Generator().manual_seed(53)
+    rows, vocab = 96, 248320
+    logits = (torch.randn((rows, vocab), generator=gen) * 3).bfloat16().cuda()
+    ids = torch.randint(0, vocab, (rows,), generator=gen).cuda()
+    temps = (torch.rand((rows,), generator=gen) + 0.4).cuda() if tempered else None
+    _, entropy, squares = _launch_aux(logits, ids, temps, True)
+    g, g_sq = (torch.randn((rows,), generator=gen).cuda() for _ in range(2))
+    g_ent = torch.randn((rows,), generator=gen).cuda()
+    g_ent[::2] = 0.0
+    junk = entropy.clone()
+    junk[::2] = float("nan")
+
+    def vjp(grad_entropy, entropy_values):
+        return aux.selected_logprob_aux_vjp_fast(
+            logits, ids, g, grad_entropy, entropy_values,
+            grad_sum_pi_squared=g_sq, sum_pi_squared=squares, temperatures=temps,
+        )
+
+    assert_zero_ulp(vjp(g_ent, junk), vjp(g_ent, entropy), label="entropy of zero-cotangent rows")
+    zeros = torch.zeros_like(g_ent)
+    assert_zero_ulp(vjp(zeros, zeros), vjp(zeros, entropy), label="no entropy cotangent at all")
+
+
+@pytest.mark.sm100
+@pytest.mark.kernel
+@pytest.mark.gate1
+@pytest.mark.parametrize("tempered", [False, True])
+def test_sm100_chunked_selected_lm_head_keeps_no_tensor_on_the_autograd_node(tempered: bool) -> None:
+    """A ``sum(p^2)``-only request saves tensors through ``save_for_backward`` alone."""
+    require_sm100()
+    from invariant_kernel import ops
+
+    gen = torch.Generator().manual_seed(59)
+    rows, vocab, hidden = 300, 50257, 768
+    h = (torch.randn((rows, hidden), generator=gen) * 0.5).bfloat16().cuda()
+    w = (torch.randn((vocab, hidden), generator=gen) * hidden**-0.5).bfloat16().cuda()
+    labels = torch.randint(0, vocab, (rows,), generator=gen).cuda()
+    mask = torch.zeros((vocab,), dtype=torch.bool, device="cuda")
+    mask[5::97] = True
+    temps = (torch.rand((rows,), generator=gen) + 0.4).cuda() if tempered else None
+    g, g_sq = (torch.randn((rows,), generator=gen).cuda() for _ in range(2))
+
+    def grads(*, save_on_cpu=False, **flags):
+        hg, wg = h.clone().requires_grad_(True), w.clone().requires_grad_(True)
+        hooks = torch.autograd.graph.save_on_cpu() if save_on_cpu else contextlib.nullcontext()
+        with hooks:
+            out = ops.chunked_selected_lm_head(
+                hg, wg, labels, temperatures=temps, vocabulary_mask=mask, chunk_size=128, **flags
+            )
+        assert _tensors_on_node(out[-1]) == []
+        return torch.autograd.grad([out[0], out[-1]], (hg, wg), [g, g_sq])
+
+    want = grads(calculate_sum_pi_squared=True)
+    assert all(torch.isfinite(grad).all() for grad in want)
+    for name, got in (
+        ("under save_on_cpu", grads(save_on_cpu=True, calculate_sum_pi_squared=True)),
+        # The same loss with an entropy output that receives no cotangent.
+        ("next to an unused entropy", grads(calculate_entropy=True, calculate_sum_pi_squared=True)),
+    ):
+        assert_zero_ulp(got[0], want[0], label=f"dh {name}")
+        assert_zero_ulp(got[1], want[1], label=f"dw {name}")
+
+
 @pytest.mark.sm100
 @pytest.mark.kernel
 @pytest.mark.gate1

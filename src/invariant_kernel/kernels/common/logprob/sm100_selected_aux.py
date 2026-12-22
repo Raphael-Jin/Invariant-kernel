@@ -515,7 +515,8 @@ def selected_logprob_aux_vjp_fast(
 ) -> torch.Tensor:
     """2-pass online VJP of ``(selected log-prob, entropy[, sum(p^2)])`` w.r.t. ``logits``.
 
-    ``entropy`` / ``sum_pi_squared`` are the forward values of the same rows. Supports the
+    ``entropy`` / ``sum_pi_squared`` are the forward values of the same rows; a row's
+    ``entropy`` is only used where its ``grad_entropy`` is non-zero. Supports the
     race-free in-place ``out=logits`` overwrite of ``selected_logprob_logits_vjp_fast``.
     """
     if (
